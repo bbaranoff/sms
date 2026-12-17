@@ -492,6 +492,47 @@ def hlr_msisdn_to_imsi(msisdn: str,
 # MT SMS Injection (local)
 # ═══════════════════════════════════════════════════════════════════════════════
 
+MSC_LOG = os.environ.get("RELAY_MSC_LOG", "/var/log/osmocom/osmo-msc.log")
+MT_ESSAIS = int(os.environ.get("RELAY_MT_ATTEMPTS", "4"))
+MT_PAUSE_S = float(os.environ.get("RELAY_MT_PAUSE_S", "20"))
+
+
+def _taille(chemin: str) -> int:
+    try:
+        return os.path.getsize(chemin)
+    except OSError:
+        return 0
+
+
+def _issue_mt(imsi: str, depuis: int, delai: float = 90.0) -> str:
+    """Reads the MSC log from offset `depuis`: after "Going to send a MT SMS" for this IMSI, the next
+    report of the SMR layer: MNSMS-DATA-IND (an RP-ACK/RP-ERROR came back: delivered to the phone) ->
+    "remis", MNSMS-ERROR-IND (the link broke) -> "erreur"; nothing within `delai` -> "inconnu"."""
+    fin, pos, vu, reste = time.time() + delai, depuis, False, ""
+    while time.time() < fin:
+        try:
+            with open(MSC_LOG, "rb") as f:
+                f.seek(0, 2)
+                if f.tell() < pos:
+                    pos = 0
+                f.seek(pos)
+                bloc = f.read().decode("utf-8", "replace")
+                pos = f.tell()
+        except OSError:
+            bloc = ""
+        lignes = (reste + bloc).split("\n")
+        reste = lignes.pop()
+        for l in lignes:
+            if not vu:
+                vu = ("IMSI-" + imsi) in l and "Going to send a MT SMS" in l
+            elif "MNSMS-ERROR-IND" in l:
+                return "erreur"
+            elif "MNSMS-DATA-IND" in l and "WAIT_FOR_RP_ACK" in l:
+                return "remis"
+        time.sleep(1.0)
+    return "inconnu"
+
+
 def inject_mt_sms(dest_imsi: str, message_text: str, from_number: str,
                   sc_address: str, sendmt_socket: str = SENDMT_SOCKET) -> bool:
     # Wait for socket if not present yet (race at startup)
@@ -979,12 +1020,26 @@ class MOLogWatcher(threading.Thread):
         if not message_text:
             message_text = "[undecoded]"
 
-        inject_mt_sms(
-            dest_imsi=dest_imsi,
-            message_text=message_text,
-            from_number=entry.sender_number,
-            sc_address=self.sc_address
-        )
+        # [2026-12-17] NEW ATTEMPTS: a delivery that fails (MNSMS-ERROR-IND in the MSC: the radio of an
+        # instance of the air lost the link, often at the start of ciphering) was lost for good. Up to
+        # MT_ESSAIS deliveries, MT_PAUSE_S apart, while the MSC reports an error for this subscriber.
+        threading.Thread(target=self._remettre, args=(dest_imsi, message_text, entry.sender_number),
+                         daemon=True).start()
+
+    def _remettre(self, dest_imsi: str, message_text: str, sender: str):
+        for essai in range(1, MT_ESSAIS + 1):
+            debut = _taille(MSC_LOG)
+            if not inject_mt_sms(dest_imsi=dest_imsi, message_text=message_text,
+                                 from_number=sender, sc_address=self.sc_address):
+                return
+            issue = _issue_mt(dest_imsi, debut)
+            if issue != "erreur":
+                if essai > 1:
+                    logging.info(f"MT SMS IMSI={dest_imsi}: {issue} at attempt {essai}")
+                return
+            logging.warning(f"MT SMS IMSI={dest_imsi}: delivery failed (attempt {essai}/{MT_ESSAIS})")
+            time.sleep(MT_PAUSE_S)
+        logging.error(f"MT SMS IMSI={dest_imsi}: given up after {MT_ESSAIS} attempts")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
